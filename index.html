@@ -47,6 +47,10 @@
                 <i class="fa-solid fa-gear text-violet-400"></i>
                 <span class="hidden sm:inline">Preferences</span>
             </button>
+            <button id="surface-btn" class="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 active:scale-95 text-xs font-medium rounded-lg border border-slate-700 transition flex items-center space-x-1.5">
+                <i class="fa-solid fa-mountain text-sky-400"></i>
+                <span class="hidden sm:inline">Surface View</span>
+            </button>
             <button id="info-btn" class="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 active:scale-95 text-xs font-medium rounded-lg border border-slate-700 transition flex items-center space-x-1.5">
                 <i class="fa-solid fa-circle-info text-amber-400"></i>
                 <span class="hidden sm:inline">About</span>
@@ -86,7 +90,19 @@
                     <span class="text-slate-400">Planet-Moon Alerts:</span>
                     <span id="hud-alerts" class="font-mono font-semibold text-rose-400">0</span>
                 </div>
+                <div class="flex justify-between space-x-6">
+                    <span class="text-slate-400">Physics FPS:</span>
+                    <span id="hud-pfps" class="font-mono font-semibold text-rose-400">0</span>
+                </div>
+                <div class="flex justify-between space-x-6">
+                    <span class="text-slate-400">Render FPS:</span>
+                    <span id="hud-rfps" class="font-mono font-semibold text-rose-400">0</span>
+                </div>
             </div>
+
+            <canvas id="surfaceCanvas" class="hidden absolute inset-0 w-full h-full z-20"></canvas>
+            <button id="btn-surface-playpause" class="hidden absolute top-4 left-1/2 translate-x-3 z-30 px-3 py-1.5 bg-emerald-900/90 border border-emerald-700 rounded-lg text-xs text-emerald-200">Pause Sim</button>
+            <button id="btn-exit-surface" class="hidden absolute top-4 left-1/2 -translate-x-1/2 z-30 px-3 py-1.5 bg-slate-900/90 border border-slate-700 rounded-lg text-xs text-slate-200">Exit Surface View</button>
 
             <!-- Toast for planet-moon alerts -->
             <div id="toast" class="hidden absolute top-4 right-4 z-30 bg-rose-950/90 border border-rose-700 text-rose-200 text-xs px-3 py-2 rounded-lg shadow-xl max-w-xs"></div>
@@ -346,8 +362,12 @@
                             <i class="fa-solid fa-file-arrow-down"></i>
                             <span id="lbl-merges">Export Merge Log (.txt)</span>
                         </button>
-                        <button id="btn-export-moons" class="w-full py-2 bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 rounded-lg text-xs font-medium transition flex items-center justify-center space-x-2">
+                        <button id="btn-export-speeddist" class="w-full py-2 bg-slate-800 hover:bg-slate-700 text-rose-300 border border-slate-700 rounded-lg text-xs font-medium transition flex items-center justify-center space-x-2">
                             <i class="fa-solid fa-file-arrow-down"></i>
+                            <span id="lbl-speeddist">Export Speed & Distance Log (.txt)</span>
+                        </button>
+                        <button id="btn-export-moons" class="w-full py-2 bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 rounded-lg text-xs font-medium transition flex items-center justify-center space-x-2">
+                        <i class="fa-solid fa-file-arrow-down"></i>
                             <span id="lbl-moons">Export Planet-Moon Log (.txt)</span>
                         </button>
                     </div>
@@ -517,6 +537,12 @@
     const canvas = document.getElementById('simCanvas');
     const ctx = canvas.getContext('2d');
     const container = document.getElementById('canvas-container');
+    const pfpsElement = document.getElementById('hud-pfps');
+    let renderFrameCount = 0;
+    let lastRfpsUpdate = performance.now();
+    let currentRfps = 0;
+    const hudRfpsEl = document.getElementById('hud-rfps');
+
 
     let bodies = [];
     let isRunning = false;
@@ -529,7 +555,8 @@
     let nextDiskLogTime = DISK_LOG_INTERVAL;
     let nextMoonCheckTime = MOON_START_YEAR;
     let moonTrack = new Map();                     // moonId -> { planetId, streak }
-    let diskLogs = [], mergeLogs = [], moonLogs = [];
+    let diskLogs = [], mergeLogs = [], moonLogs = [], speedDistLogs = [];
+    const prevSD = new Map();   // body id -> { dist, speed } from the previous frame
     let selectedBody = null, followedBody = null;
 
     let config = {
@@ -634,7 +661,8 @@
         nextDiskLogTime = DISK_LOG_INTERVAL;
         nextMoonCheckTime = MOON_START_YEAR;
         moonTrack = new Map();
-        diskLogs = []; mergeLogs = []; moonLogs = [];
+        diskLogs = []; mergeLogs = []; moonLogs = []; speedDistLogs = [];
+        prevSD.clear();
         selectedBody = null; followedBody = null;
         document.getElementById('inspector-panel').classList.add('hidden');
 
@@ -642,25 +670,29 @@
         bodies.push(makeBody(0, 0, 0, 0, M, true));
         const bands = diskBands();
         const G = effectiveG();
-        for (let i = 0; i < config.asteroidCount; i++) {
-            const [minR, maxR] = bands[i % bands.length];
-            const r = minR + (maxR - minR) * Math.random();
-            const th = Math.random() * Math.PI * 2;
-            const vMag = Math.sqrt(G * M / r) * (0.98 + Math.random() * 0.04);
-            const dk = config.disks[i % bands.length];
+        for (let d = 0; d < bands.length; d++) {
+            const [minR, maxR] = bands[d];
+            const dk = config.disks[d];
             const lo = Math.min(dk.minM, dk.maxM), hi = Math.max(dk.minM, dk.maxM);
-            const mass = (lo + Math.random() * (hi - lo)) / 332946;   // Earth masses -> M_sun
-            bodies.push(makeBody(
-                Math.cos(th) * r, Math.sin(th) * r,
-                -Math.sin(th) * vMag, Math.cos(th) * vMag,
-                mass, false
-            ));
+            for (let i = 0; i < dk.count; i++) {
+                const r = minR + (maxR - minR) * Math.random();
+                const th = Math.random() * Math.PI * 2;
+                const vMag = Math.sqrt(G * M / r) * (0.98 + Math.random() * 0.04);
+                const mass = (lo + Math.random() * (hi - lo)) / 332946;   // Earth masses -> M_sun
+                bodies.push(makeBody(
+                    Math.cos(th) * r, Math.sin(th) * r,
+                    -Math.sin(th) * vMag, Math.cos(th) * vMag,
+                    mass, false
+                ));
+            }
         }
+
         updateHUD();
     }
 
     // ================= PHYSICS =================
     function physicsStep(dt) {
+        const old_time = performance.now() * 1000;
         stepCount++;
         const prevYear = Math.floor(simTime);
         simTime += dt;
@@ -750,6 +782,25 @@
         }
 
         // Trails
+        // Speed & Distance Increasing Check (every frame)
+        {
+            const star = getStar();
+            for (const b of bodies) {
+                if (b.isStar) continue;
+                const d = Math.hypot(b.x - star.x, b.y - star.y);
+                const s = Math.hypot(b.vx, b.vy);
+                const prev = prevSD.get(b.id);
+                if (prev && d > prev.dist && s > prev.speed) {
+                    speedDistLogs.push({
+                        year: simTime, frame: stepCount, name: getName(b), mass: b.mass,
+                        dist: d, distDelta: d - prev.dist, speed: s, speedDelta: s - prev.speed
+                    });
+                }
+                prevSD.set(b.id, { dist: d, speed: s });
+            }
+        }
+
+        // Trails
         if (config.showTrails && stepCount % 5 === 0) {
             for (const b of bodies) {
                 if (b.isStar) continue;
@@ -767,7 +818,41 @@
             checkPlanetMoons(nextMoonCheckTime);
             nextMoonCheckTime += MOON_CHECK_INTERVAL;
         }
+
+                const new_time = performance.now() * 1000;
+        const diff = new_time - old_time;
+
+        if (diff > 0) {
+            const pfps = (1000000 / diff).toFixed(1);
+            const ms = diff / 1000; // ms = how long a physics step lasts in milliseconds
+
+            let tier, color;
+            if (ms < 1) {
+                tier = 'Lightning'; color = '#00FF00';
+            } else if (ms < 10) {
+                tier = 'Amazing';   color = '#40FF00';
+            } else if (ms < 20) {
+                tier = 'Great';     color = '#80FF00';
+            } else if (ms < 40) {
+                tier = 'Good';      color = '#BFFF00';
+            } else if (ms < 70) {
+                tier = 'Okay';      color = '#FFFF00';
+            } else if (ms < 100) {
+                tier = 'Poor';      color = '#FFBF00';
+            } else if (ms < 400) {
+                tier = 'Bad';       color = '#FF8000';
+            } else if (ms < 1000) {
+                tier = 'Horrible';  color = '#FF4000';
+            } else {
+                tier = 'Snail';     color = '#FF0000';
+            }
+
+            pfpsElement.style.color = color;
+            pfpsElement.textContent = `${pfps} (${tier})`;
+        }
+
     }
+
 
     // Merge: heavier body absorbs lighter one. Records full pre/post-crash snapshot.
     function mergeBodies(i, j, removed) {
@@ -1082,8 +1167,10 @@
     let lastTs = performance.now();
     let frameTick = 0;
     function mainLoop(ts) {
+
         const realDt = Math.min(0.1, (ts - lastTs) / 1000);
         lastTs = ts;
+
 
         if (isRunning) {
             // Real-time modes ignore Time Speed. "Off" uses the normal rate.
@@ -1102,9 +1189,43 @@
             if (frameTick % 4 === 0) updateHUD();
         }
 
-        render();
+        const rOldTime = performance.now() * 1000;
+        if (surfaceMode) drawSurfaceView();
+        else render();
+        const rNewTime = performance.now() * 1000;
+        const rDiff = rNewTime - rOldTime;
+
+        if (rDiff > 0 && hudRfpsEl) {
+            const rfps = 1000000 / rDiff;
+
+            let tier, color;
+            if (rfps >= 500) {
+                tier = 'Lightning'; color = '#00FF00';
+            } else if (rfps >= 200) {
+                tier = 'Amazing';   color = '#40FF00';
+            } else if (rfps >= 60) {
+                tier = 'Great';     color = '#80FF00';
+            } else if (rfps >= 45) {
+                tier = 'Good';      color = '#BFFF00';
+            } else if (rfps >= 30) {
+                tier = 'Okay';      color = '#FFFF00';
+            } else if (rfps >= 15) {
+                tier = 'Poor';      color = '#FFBF00';
+            } else if (rfps >= 5) {
+                tier = 'Bad';       color = '#FF8000';
+            } else if (rfps >= 0.5) {
+                tier = 'Horrible';  color = '#FF4000';
+            } else {
+                tier = 'Snail';     color = '#FF0000';
+            }
+
+            hudRfpsEl.style.color = color;
+            hudRfpsEl.textContent = `${rfps.toFixed(1)} (${tier})`;
+        }
+
         requestAnimationFrame(mainLoop);
     }
+
 
     // ================= HUD & INSPECTOR =================
     function updateHUD() {
@@ -1163,11 +1284,15 @@ function selectBody(b) {
         URL.revokeObjectURL(url);
     }
 
-    const LOG_HEADER = () => [
-        `Initial Asteroids: ${config.asteroidCount} | Star Mass: ${config.starMass.toFixed(1)} M☉ | Disk: ${config.diskSpread} | Mode: ${config.collisionMode}`,
-        `Time Speed: ${config.timeSpeed.toFixed(1)}x | G multiplier: ${config.gravityStrength.toFixed(1)}x`,
-        '----------------------------------------------------------------'
-    ].join('\n') + '\n';
+    const LOG_HEADER = () => {
+        const totalAsteroids = config.disks.slice(0, config.diskCount).reduce((sum, dk) => sum + dk.count, 0);
+        return [
+            `Initial Asteroids: ${totalAsteroids} | Star Mass: ${config.starMass.toFixed(1)} M☉ | Disks: ${config.diskCount} (${config.diskSpread}) | Mode: ${config.collisionMode}`,
+            `Time Speed: ${config.timeSpeed.toFixed(1)}x | G multiplier: ${config.gravityStrength.toFixed(1)}x`,
+            '----------------------------------------------------------------'
+        ].join('\n') + '\n';
+    };
+
 
     document.getElementById('btn-export-disk').addEventListener('click', () => {
         let t = `=== ProtoDisk N-Body | System 1: Disk Background Log ===\n` + LOG_HEADER();
@@ -1196,11 +1321,21 @@ function selectBody(b) {
         downloadFile(`protodisk-merge-log-${simTime.toFixed(1)}yrs.txt`, t);
     });
 
+    document.getElementById('btn-export-speeddist').addEventListener('click', () => {
+        let t = `=== ProtoDisk N-Body | Speed & Distance Increasing Check ===\n` + LOG_HEADER();
+        t += `Total Events: ${speedDistLogs.length}\n`;
+        t += `A event is logged when a body's distance from the star AND speed both increase between two frames.\n\n`;
+        for (const e of speedDistLogs) {
+            t += `Year ${e.year.toFixed(3)} | Frame ${e.frame} | ${e.name} | Mass ${e.mass.toFixed(7)} M☉ | Distance ${e.dist.toFixed(5)} AU (+${e.distDelta.toFixed(6)}) | Speed ${e.speed.toFixed(5)} AU/yr (+${e.speedDelta.toFixed(6)})\n`;
+        }
+        downloadFile(`protodisk-speed-distance-log-${simTime.toFixed(1)}yrs.txt`, t);
+    });
+
     document.getElementById('btn-export-moons').addEventListener('click', () => {
-        let t = `=== ProtoDisk N-Body | System 3: Planet-Moon Detector Log (from Year ${MOON_START_YEAR}) ===\n` + LOG_HEADER();
+    let t = `=== ProtoDisk N-Body | System 3: Planet-Moon Detector Log (from Year ${MOON_START_YEAR}) ===\n` + LOG_HEADER();
         t += `Total Alerts: ${moonLogs.length}\n`;
         for (const a of moonLogs) {
-            t += `Year ${a.year.toFixed(1)} | Frame ${a.frame} | ALERT | Moon: ${a.moonName} (${a.moonMass.toFixed(7)} M☉) | Planet: ${a.planetName} (${a.planetMass.toFixed(6)} M☉) | Separation: ${a.separation.toFixed(5)} AU | Hill radius: ${a.hill.toFixed(4)} AU | Relative speed: ${a.relSpeed.toFixed(5)} AU/yr | Consecutive yearly checks: ${a.streak}\n`;
+            t += `Year ${a.year.toFixed(1)} | Frame ${a.frame} | ALERT | Moon: ${a.moonName} (${a.moonMass.toFixed(7)} M☉) | Planet: ${a.planetName} (${a.planetMass.toFixed(6)} M☉) | Separation: ${a.separation.toFixed(5)} AU | Hill radius: ${a.hill.toFixed(4)} AU | Relative speed: ${a.relSpeed.toFixed(5)} AU/yr | Consecutive half yearly checks: ${a.streak}\n`;
         }
         downloadFile(`protodisk-planet-moon-log-${simTime.toFixed(1)}yrs.txt`, t);
     });
@@ -1465,6 +1600,8 @@ function selectBody(b) {
     function setPlayUI() {
         document.getElementById('play-icon').className = isRunning ? 'fa-solid fa-pause' : 'fa-solid fa-play';
         document.getElementById('play-text').textContent = isRunning ? 'Pause Sim' : (simTime > 0 ? 'Resume Sim' : 'Start Sim');
+        const surfLabel = document.getElementById('btn-surface-playpause');
+        if (surfLabel) surfLabel.textContent = isRunning ? 'Pause Sim' : 'Resume Sim';
         const badge = document.getElementById('status-badge');
         badge.textContent = isRunning ? 'Running' : (simTime > 0 ? 'Paused' : 'Configuring');
         badge.className = isRunning
@@ -1635,6 +1772,124 @@ function selectBody(b) {
 
     // Refresh the list every second so merges and movement stay current
     setInterval(() => { renderTeleportList(); updateTeleportButton(); }, 1000);
+    // ================= SURFACE VIEW =================
+    const surfCanvas = document.getElementById('surfaceCanvas');
+    const surfCtx = surfCanvas.getContext('2d');
+    let surfaceMode = false;
+    let surfObserver = null;
+
+    function resizeSurface() {
+        surfCanvas.width = container.clientWidth;
+        surfCanvas.height = container.clientHeight;
+    }
+    window.addEventListener('resize', resizeSurface);
+    resizeSurface();
+
+    function openSurfaceView() {
+        if (!selectedBody) { showToast('Select a body first, then press Surface View'); return; }
+        surfObserver = selectedBody;
+        surfaceMode = true;
+        resizeSurface();
+        surfCanvas.classList.remove('hidden');
+        document.getElementById('btn-exit-surface').classList.remove('hidden');
+        document.getElementById('btn-surface-playpause').classList.remove('hidden');
+        document.getElementById('btn-surface-playpause').textContent = isRunning ? 'Pause Sim' : 'Resume Sim';
+    }
+
+    function closeSurfaceView() {
+        surfaceMode = false;
+        surfObserver = null;
+        surfCanvas.classList.add('hidden');
+        document.getElementById('btn-exit-surface').classList.add('hidden');
+        document.getElementById('btn-surface-playpause').classList.add('hidden');
+    }
+    function drawSurfaceView() {
+        const W = surfCanvas.width, H = surfCanvas.height;
+        const ob = surfObserver;
+        if (!ob || !bodies.includes(ob)) { closeSurfaceView(); return; }
+
+        // "Up" = away from the star, "forward" = sideways along the disk
+        const star = getStar();
+        let ux = ob.x - star.x, uy = ob.y - star.y;
+        const ul = Math.hypot(ux, uy) || 1;
+        ux /= ul; uy /= ul;
+        const fx = -uy, fy = ux;
+
+        const groundY = H * 0.72;             // the surface line
+        const K = Math.min(W, H) * 0.55;      // overall view scale
+
+        // Sky
+        surfCtx.fillStyle = '#05050a';
+        surfCtx.fillRect(0, 0, W, H);
+
+        // Ground: the color of the body you're standing on
+        const groundColor = stageOf(ob.mass).color;
+        surfCtx.fillStyle = groundColor + '55';
+        surfCtx.fillRect(0, groundY, W, H - groundY);
+        surfCtx.strokeStyle = groundColor;
+        surfCtx.lineWidth = 2;
+        surfCtx.beginPath();
+        surfCtx.moveTo(0, groundY);
+        surfCtx.lineTo(W, groundY);
+        surfCtx.stroke();
+
+        // Draws one body in the sky
+        function drawSky(x, y, rawSize, color, glow) {
+            const size = Math.min(40, Math.max(1.5, rawSize));
+            if (glow > 0) {
+                const haloR = size / 2 + Math.min(60, glow * 0.3);
+                const g = surfCtx.createRadialGradient(x, y, size / 2, x, y, haloR);
+                g.addColorStop(0, color + '99');
+                g.addColorStop(1, color + '00');
+                surfCtx.fillStyle = g;
+                surfCtx.beginPath(); surfCtx.arc(x, y, haloR, 0, Math.PI * 2); surfCtx.fill();
+            }
+            surfCtx.fillStyle = color;
+            surfCtx.beginPath(); surfCtx.arc(x, y, size / 2, 0, Math.PI * 2); surfCtx.fill();
+        }
+
+        // Star
+        {
+            const rx = star.x - ob.x, ry = star.y - ob.y;
+            const D = Math.hypot(rx, ry);
+            const f = rx * fx + ry * fy;
+            const l = rx * ux + ry * uy;
+            const sc = K / (D + 1);
+            const x = W / 2 + f * sc, y = groundY - l * sc;
+            if (l > 0) drawSky(x, y, 14, '#fbbf24', 40);
+        }
+
+        // Other bodies: only those above the surface line are visible
+        for (const b of bodies) {
+            if (b === ob || b.isStar) continue;
+            const rx = b.x - ob.x, ry = b.y - ob.y;
+            const D = Math.hypot(rx, ry);
+            if (D <= 0) continue;
+            const f = rx * fx + ry * fy;
+            const l = rx * ux + ry * uy;
+            if (l <= 0) continue;             // below the surface, hidden
+            const sc = K / (D + 1);
+            const x = W / 2 + f * sc;
+            const y = groundY - l * sc;
+            if (x < -40 || x > W + 40 || y < -40) continue;
+
+            const stage = stageOf(b.mass);
+            const size = 40 / (D + 0.5);      // farther = smaller
+            drawSky(x, y, size, stage.color, stage.glow);
+        }
+
+        surfCtx.fillStyle = 'rgba(148, 163, 184, 0.9)';
+        surfCtx.font = '11px Inter, sans-serif';
+        surfCtx.fillText(`Standing on: ${getName(ob)}`, 12, H - 12);
+    }
+
+    document.getElementById('surface-btn').addEventListener('click', openSurfaceView);
+    document.getElementById('btn-exit-surface').addEventListener('click', closeSurfaceView);
+    const surfPlayBtn = document.getElementById('btn-surface-playpause');
+    surfPlayBtn.addEventListener('click', () => {
+        isRunning = !isRunning;
+        setPlayUI();
+    });
     // ================= CANVAS INTERACTION =================
     function pickBodyAt(mx, my) {
         const W = canvas.width, H = canvas.height;
